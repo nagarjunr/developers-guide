@@ -96,6 +96,7 @@ This repository serves as a comprehensive knowledge base for developers working 
 - [UV and Corporate Proxies](devops/uv-corporate-proxy-setup.md) - Fixing UV behind SSL-intercepting proxies
 - [Enterprise Python Setup](devops/enterprise-python-setup.md) - Corporate networks, proxies, and CA certificates
 - [Docker Builds Behind Corporate Proxies](devops/docker-corporate-proxy-build.md) - host-gateway, build-arg proxies, and private Git deps
+- [Windows TLS "Incompatible Key Usage" Error](devops/windows-tls-incompatible-key-usage.md) - Go and Schannel failures when the certificate is valid but Windows lacks the root, with diagnosis flow and a one-certificate fix
 - [Secure Remote Access Patterns](devops/secure-remote-access-patterns.md) - Port forwarding vs. Tailscale vs. reverse SSH vs. ngrok for edge devices
 - [NVMe + NFS Backup Target for Home Assistant](devops/home-assistant-backup-nvme-nfs.md) - NFS export, fstab safety, encrypted backups, and what breaks over Wi-Fi
 
