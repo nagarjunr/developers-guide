@@ -530,6 +530,8 @@ These are the points that are not obvious until they bite.
 | `Permission denied (publickey)` with a correct key | Loose permissions, or the server's `authorized_keys` or home folder is group-writable | `chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys`; fix the home folder |
 | Works with `-i`, not without | Client offers other keys first, or `IdentityFile` missing | Set `IdentityFile` and `IdentitiesOnly yes` in `~/.ssh/config` |
 | Worked until you added a passphrase | The key is no longer loaded in the agent | `ssh-add` it (macOS: `--apple-use-keychain`) |
+| SSH works in a terminal, but a desktop app gets `Permission denied (publickey)` | The app runs SSH in BatchMode, so it cannot prompt for the passphrase, and the key is not loaded in the agent | On macOS, store the passphrase with `ssh-add --apple-use-keychain`, then set `UseKeychain yes`, `AddKeysToAgent yes` and `IdentityFile` in `~/.ssh/config` |
+| `Operation timed out` on port 22, before any key prompt | A network block, not a key problem: stopped VM, changed public IP, firewall or security group rule, or Azure just-in-time (JIT) access with no active request | Check the VM state and public IP, then the rules on both the network interface and the subnet. With JIT, request access first |
 | Locked out after adding `from=` | The server saw a proxy or bridge address, not the real client | Print `SSH_CONNECTION` after a good login and use that, or drop `from=` |
 | `Connection closed` right after a service restart | The SSH service was restarting | Retry after a few seconds |
 | New key refused although added | Key added to the wrong user or the wrong account's file | Check `whoami` on the server and that file's owner |
