@@ -376,9 +376,38 @@ notes, render them yourself from the REST API.
 15. **Graph index migration.** After upgrading across the graph-index change the status
     shows `graphIndex.state: needs-migration`. Run
     `agentmemory graph-index migrate --allow-legacy-scan` once (it reads the full legacy
-    graph, so do it when idle). A leftover `graph-index-partial` warning for records over
-    the index limits is informational; the canonical data is kept.
-16. **Synced vault caveat.** A vault inside a cloud-sync folder breaks the export if the
+    graph, so do it when idle). A leftover `graph-index-partial` warning ("N graph
+    records exceed index limits") is fixable, see the next item.
+16. **Compact oversized graph provenance.** `graph-index-partial` appears when graph
+    nodes carry more source-observation ids than the index keeps (128). Older versions
+    let that list grow without a bound, so after an upgrade hundreds of nodes (typically
+    `file` nodes) can be over the limit: one store had 497 of 665 file nodes flagged and
+    about 175,000 surplus ids. Graph retrieval then reports `coverage: partial` until the
+    list is trimmed. The repair is `POST /agentmemory/graph/compact`, which keeps the
+    **newest 32 ids per node** (nodes, edges and observations are untouched, but the
+    older provenance links are gone). Because that is lossy:
+    - take a snapshot first (`POST /agentmemory/snapshot/create`) and note an older
+      hourly snapshot as the restore point;
+    - **do not trust `{"dryRun": true}` on v0.9.40 or earlier.** The REST handler drops
+      that option, so the "preview" runs the real compaction. A fix is proposed in
+      [rohitg00/agentmemory#2078](https://github.com/rohitg00/agentmemory/pull/2078);
+      until a release includes it, treat every call as real;
+    - on large stores run it in slices (`scope` = `nodes`, `edges`, `history`, with
+      `offset` and `limit`, then one `{"scope":"snapshot"}` call), and re-check
+      `/agentmemory/status` afterwards: `graphIndex.incompleteRecords` should be 0 and
+      `graph.coverage` `complete`.
+
+    ```bash
+    SECRET=$(cat ~/.agentmemory/secret)
+    curl -s -X POST http://localhost:3111/agentmemory/snapshot/create \
+      -H "Authorization: Bearer $SECRET" -H "Content-Type: application/json" \
+      -d '{"message":"before graph compact"}'
+    curl -s -X POST http://localhost:3111/agentmemory/graph/compact \
+      -H "Authorization: Bearer $SECRET" -H "Content-Type: application/json" -d '{"scope":"nodes"}'
+    curl -s -X POST http://localhost:3111/agentmemory/graph/compact \
+      -H "Authorization: Bearer $SECRET" -H "Content-Type: application/json" -d '{"scope":"snapshot"}'
+    ```
+17. **Synced vault caveat.** A vault inside a cloud-sync folder breaks the export if the
     sync client is not mounted, and Obsidian's `.obsidian` settings can conflict across
     machines.
 
@@ -408,6 +437,7 @@ curl -s http://localhost:3113/agentmemory/status | jq '.problems[] | {code, mess
 | `no-llm-provider` | Keys exist but no provider chosen | Set `AGENTMEMORY_LLM_PROVIDER`, restart |
 | `index-vector-backfill-pending` | Old observations lack embeddings | `AGENTMEMORY_VECTOR_BACKFILL=all`, raise `_MAX`, restart |
 | `graph-index-not-ready` | Graph index needs migration | `agentmemory graph-index migrate --allow-legacy-scan` |
+| `graph-index-partial` | Graph nodes hold more source ids than the index keeps | Snapshot, then `POST /agentmemory/graph/compact` (lossy, `dryRun` is not honored on v0.9.40; see Lessons learned 16) |
 | `REGISTRY_UNREACHABLE` in compose log | Engine cannot reach worker registry | Proxy/CA env missing for the daemon (see the proxy section) |
 | `MANAGED_ENGINE_LISTENER_UNAVAILABLE` / `Address already in use` | Two supervisors or a stale engine | Keep one LaunchAgent; stop stray `iii` processes |
 | 401 `invalid subscription key or wrong API endpoint` in worker log | Endpoint reached, key or endpoint wrong | Re-test with curl (step 4) |
