@@ -125,14 +125,24 @@ chmod 600 ~/.agentmemory/.env
 Recommended settings:
 
 ```bash
-# LLM used for summaries (any Anthropic-compatible endpoint)
+# LLM used for summaries. Since v0.9.x you must CHOOSE a provider explicitly: keys found
+# in the environment alone are not enough (status shows `llm: noop` until you do).
+# Option A - Anthropic-compatible endpoint (Azure AI Foundry)
+AGENTMEMORY_LLM_PROVIDER=anthropic
 ANTHROPIC_API_KEY=<your key>
-ANTHROPIC_BASE_URL=https://<resource>.services.ai.azure.com/anthropic   # Azure AI Foundry
+ANTHROPIC_BASE_URL=https://<resource>.services.ai.azure.com/anthropic
 ANTHROPIC_MODEL=<deployment name, e.g. claude-haiku-4-5>
 
-# Do not let a stray shell variable pick the provider (see Lessons learned)
-OPENAI_API_KEY_FOR_LLM=false
-EMBEDDING_PROVIDER=local          # free on-device embeddings, no key needed
+# Option B - Azure OpenAI (v1 endpoint). The "model" is the DEPLOYMENT name.
+# AGENTMEMORY_LLM_PROVIDER=openai
+# OPENAI_API_KEY=<your key>
+# OPENAI_BASE_URL=https://<resource>.services.ai.azure.com/openai/v1
+# OPENAI_MODEL=<deployment name>
+
+# Local embeddings: free, on-device, no key (do not let a stray shell variable pick this)
+EMBEDDING_PROVIDER=local
+AGENTMEMORY_VECTOR_BACKFILL=all   # embed existing observations (opt-in, see Lessons learned)
+AGENTMEMORY_VECTOR_BACKFILL_MAX=10000
 
 # Features worth enabling
 CONSOLIDATION_ENABLED=true        # summaries -> long-term memories
@@ -157,6 +167,25 @@ curl -s "https://<resource>.services.ai.azure.com/anthropic/v1/messages" \
 A 200 with a normal reply means `ANTHROPIC_BASE_URL` + `x-api-key` will work, because
 agentmemory's Anthropic provider uses exactly that header. The `model` value is the
 **deployment name** on your resource.
+
+For the Azure OpenAI (v1) option the check is the same idea with a Bearer token:
+
+```bash
+curl -s "https://<resource>.services.ai.azure.com/openai/v1/chat/completions" \
+  -H "content-type: application/json" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"model":"<deployment>","messages":[{"role":"user","content":"say ok"}],"max_completion_tokens":16}'
+```
+
+Some newer models reject `max_tokens`; use `max_completion_tokens` for them.
+
+After the first restart, confirm the daemon agrees with you:
+
+```bash
+curl -s http://localhost:3113/agentmemory/status | jq '{llm: .provider.route, breaker: .provider.circuitBreaker.state, problems: [.problems[].code]}'
+```
+
+`llm` should name your provider and model (not `noop`) and the breaker should be `closed`.
 
 ### 5. Run it at login (macOS LaunchAgent)
 
@@ -197,28 +226,93 @@ Test the supervision by killing the worker PID: it should return within the thro
 interval. To remove: `launchctl bootout gui/$(id -u)/com.example.agentmemory` and delete
 the plist.
 
+#### Behind a corporate proxy or with a custom CA
+
+The `agentmemory` CLI starts its engine with a **scrubbed environment**: only `HOME`,
+`PATH`, locale and a few `AGENTMEMORY_*`/`III_*` variables are passed on. Proxy variables
+(`HTTPS_PROXY`, ...) and CA bundle variables (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`) are
+dropped, so the engine cannot download its workers from the registry
+(`REGISTRY_UNREACHABLE` / `PACKAGE_DOWNLOAD_FAILED` in
+`~/.agentmemory/compose-3111.log`), and the worker cannot reach your LLM endpoint
+(`Connection error`, or `fetch failed` while downloading the local embedding model).
+
+Workaround: have launchd run the engine's compose command directly, with the environment
+set in the plist, via a small wrapper. The wrapper also solves a second problem: the
+worker reads a **generated** copy of `.env` (`<data dir>/compose/.agentmemory-filtered.env`)
+that only the CLI regenerates. Rebuilding it in the wrapper keeps `~/.agentmemory/.env`
+the single file you edit.
+
+```bash
+#!/bin/bash
+# ~/.agentmemory/start-daemon.sh  (chmod 700)
+# 1. regenerate the worker env from ~/.agentmemory/.env: drop the reserved III_* keys,
+#    strip inline comments, skip shell-only lines, resolve ${NAME} refs from a secrets file
+# 2. exec the compose daemon
+APP="$HOME/Library/Application Support/agentmemory/compose"
+# ... (python/sed step writing "$APP/.agentmemory-filtered.env" with mode 600) ...
+exec "$HOME/.agentmemory/bin/iii" compose --up --namespace agentmemory-3111 \
+     -f "$APP/worker-compose.yaml"
+```
+
+In the plist, point `ProgramArguments` at the wrapper and add to `EnvironmentVariables`:
+`HTTPS_PROXY`/`HTTP_PROXY` (both cases), `NO_PROXY=localhost,127.0.0.1`, and
+`SSL_CERT_FILE`. Put the same proxy settings in `~/.agentmemory/.env` as well so they
+reach the worker, plus `NODE_USE_ENV_PROXY=1` (Node's built-in `fetch` ignores proxy
+variables without it) and `NODE_EXTRA_CA_CERTS`.
+
+Notes:
+
+- First fetch the worker packages once with the same environment:
+  `iii compose build -f "$APP/worker-compose.yaml"`.
+- A CA bundle that contains the same certificate twice breaks TLS in curl and in the
+  engine (`cert already in hash table`). Deduplicate it into a private copy and point
+  `SSL_CERT_FILE` at that.
+- Keep secrets in one file and reference them from `.env` as `${NAME}`; have the wrapper
+  parse that file instead of `source`-ing it, so unrelated tokens are not exported into
+  the daemon.
+- **Only one supervisor may own the daemon.** Two LaunchAgents (or a LaunchAgent plus a
+  hand-started `agentmemory`) fight over the engine port 49134 and both crash-loop with
+  `Address already in use`. Check `launchctl list | grep -i agentmemory` first.
+- Apply `.env` changes with `launchctl kickstart -k gui/$(id -u)/<label>`.
+
 ### 6. Obsidian vault
 
 ```bash
 brew install --cask obsidian
 ```
 
-The export writes to `~/.agentmemory/vault` by default. agentmemory refuses export paths
-outside its export root, so to keep the vault elsewhere (for example a synced folder)
-**symlink** the default path to the target instead of changing the root:
+The export writes to `<AGENTMEMORY_EXPORT_ROOT>/vault`; the root defaults to
+`~/.agentmemory`. agentmemory resolves symlinks and refuses any export path whose real
+location is outside the root. In v0.9.40 a symlink from `~/.agentmemory/vault` to a
+folder elsewhere is therefore **rejected**, and the consolidation auto-export still logs
+`success: true`, so the vault silently stops updating. Move the root instead:
 
 ```bash
-mv ~/.agentmemory/vault ~/.agentmemory/vault.old
-ln -s "/path/to/your/Obsidian/AgentMemory" ~/.agentmemory/vault
+# in ~/.agentmemory/.env
+AGENTMEMORY_EXPORT_ROOT=/path/to/parent-of-vault
+
+# the default vault dir is <root>/vault, so link it to the real vault folder inside the root
+ln -s AgentMemory /path/to/parent-of-vault/vault
 ```
 
 Then open the target folder as a vault in Obsidian. Notes are written on consolidation
-(or on demand via `POST /agentmemory/obsidian/export` with an explicit `vaultDir`).
+(or on demand via `POST /agentmemory/obsidian/export` with an explicit `vaultDir`, which
+must resolve inside the root; REST calls need `Authorization: Bearer <secret>` when a
+secret exists in `~/.agentmemory/secret`).
+
+What the export contains (v0.9.40): memories, lessons and crystals as full notes, but
+sessions only as metadata (id, project, status) for the **50 most recent** sessions, with
+no summary text. Session summaries, graph data and insights live in agentmemory's own
+index and are reached through search and the MCP tools. If you want session summaries as
+notes, render them yourself from the REST API.
 
 ## Configuration cheat sheet
 
 | Setting | Worth it? | Cost / trade-off |
 |---|---|---|
+| `AGENTMEMORY_LLM_PROVIDER` | Required | Without it no LLM is used, even if API keys exist. Summaries, consolidation and graph extraction stay off. |
+| `AGENTMEMORY_VECTOR_BACKFILL` / `_MAX` | Yes | Opt-in. Embeds observations captured before embeddings worked. Capped per start (default 500), so raise `_MAX` or restart repeatedly. Free with local embeddings. |
+| `AGENTMEMORY_EXPORT_ROOT` | If the vault is outside `~/.agentmemory` | Exports are confined to this root (symlinks resolved). |
 | `CONSOLIDATION_ENABLED` | Yes | Occasional LLM calls. Needed for long-term memories (starts after about 5 summaries). |
 | `SNAPSHOT_ENABLED` | Yes | Small disk use. Cheap insurance. |
 | `GRAPH_EXTRACTION_ENABLED` | Optional | One LLM call per memory. Least proven benefit. |
@@ -237,12 +331,14 @@ Then open the target folder as a vault in Obsidian. Notes are written on consoli
 2. **A listening port does not mean a working server.** The engine kept port 3111 open
    after the worker died. Every REST path returned 404 and hooks failed silently.
    `agentmemory status` showing `Uptime: 0s` and `Health: unknown` was the tell.
-3. **Shell environment variables leak into provider detection.** A stale
-   `OPENAI_API_KEY` exported in a shell rc file was auto-selected as the LLM and
+3. **Shell environment variables leak into provider detection.** On an earlier version a
+   stale `OPENAI_API_KEY` exported in a shell rc file was auto-selected as the LLM and
    embedding provider, so every embed and summary returned 401. `agentmemory doctor` said
    "no key set" because it only reads `.env`, which made the diagnosis misleading. Pin the
-   provider explicitly (`OPENAI_API_KEY_FOR_LLM=false`, `EMBEDDING_PROVIDER=local`) and
-   run the daemon under launchd, which does not inherit your shell environment.
+   providers explicitly (`AGENTMEMORY_LLM_PROVIDER`, `EMBEDDING_PROVIDER=local`) and run
+   the daemon under launchd, which does not inherit your shell environment. Newer versions
+   go the other way: keys alone select nothing, and the LLM stays `noop` until you set
+   `AGENTMEMORY_LLM_PROVIDER`.
 4. **Check the logs for `embed failed` and `Summarize failed`.** Raw capture keeps
    working while embeddings and summaries fail, so the failure is easy to miss.
 5. **Install globally before collecting data.** The first run via `npx` stored data in a
@@ -258,7 +354,31 @@ Then open the target folder as a vault in Obsidian. Notes are written on consoli
 9. **Privacy.** Hooks record tool inputs and outputs, so file contents and commands from
    every project land in the store, and in a synced Obsidian vault if you export to one.
    Use the `forget` skill or the governance delete tool to remove sensitive material.
-10. **Synced vault caveat.** A vault inside a cloud-sync folder breaks the export if the
+10. **"Working" does not mean "summarizing".** With no LLM provider the daemon was
+    healthy and search worked, yet `mem::summarize` had 1211 calls, 0 successes, and
+    memories stayed at 0. Look at `functions[]` in the status JSON (`successCount` vs
+    `failureCount`), not just the health line.
+11. **Vector backfill is opt-in.** After fixing embeddings, only the newly captured
+    observations were embedded; thousands of older ones stayed keyword-only until
+    `AGENTMEMORY_VECTOR_BACKFILL=all` was set (and the per-start cap raised).
+12. **Obsidian export fails quietly.** Export paths are confined to
+    `AGENTMEMORY_EXPORT_ROOT`; the auto-export reported success while writing nothing
+    because the vault symlink resolved outside it. Verify by checking the `MOC.md`
+    timestamp, not the log line.
+13. **Run exactly one supervisor.** A leftover LaunchAgent from an earlier attempt kept
+    respawning the plain CLI and stole the engine port from the working one (about 400
+    crash-loop runs). List jobs with `launchctl list | grep -i agentmemory` before adding one.
+14. **Updates are manual.** `npm install -g @agentmemory/agentmemory@latest` and
+    `claude plugin update agentmemory@agentmemory`, then restart the daemon. The compose
+    file pins worker versions and is regenerated only by the CLI, and a release can pin a
+    different engine binary (`iii`) that you must install yourself if the CLI cannot
+    download it. Re-check `/agentmemory/status` after every update.
+15. **Graph index migration.** After upgrading across the graph-index change the status
+    shows `graphIndex.state: needs-migration`. Run
+    `agentmemory graph-index migrate --allow-legacy-scan` once (it reads the full legacy
+    graph, so do it when idle). A leftover `graph-index-partial` warning for records over
+    the index limits is informational; the canonical data is kept.
+16. **Synced vault caveat.** A vault inside a cloud-sync folder breaks the export if the
     sync client is not mounted, and Obsidian's `.obsidian` settings can conflict across
     machines.
 
@@ -276,6 +396,21 @@ flowchart TD
     Q4 -- "Yes" --> F4["Session not closed yet,<br/>or LLM endpoint failing.<br/>Test endpoint with curl."]
     Q4 -- "No" --> F5["Check `agentmemory status`<br/>and the viewer on :3113"]
 ```
+
+Read the status endpoint first; it explains most of the above in one call:
+
+```bash
+curl -s http://localhost:3113/agentmemory/status | jq '.problems[] | {code, message, fix}'
+```
+
+| Problem code / symptom | Meaning | Fix |
+|---|---|---|
+| `no-llm-provider` | Keys exist but no provider chosen | Set `AGENTMEMORY_LLM_PROVIDER`, restart |
+| `index-vector-backfill-pending` | Old observations lack embeddings | `AGENTMEMORY_VECTOR_BACKFILL=all`, raise `_MAX`, restart |
+| `graph-index-not-ready` | Graph index needs migration | `agentmemory graph-index migrate --allow-legacy-scan` |
+| `REGISTRY_UNREACHABLE` in compose log | Engine cannot reach worker registry | Proxy/CA env missing for the daemon (see the proxy section) |
+| `MANAGED_ENGINE_LISTENER_UNAVAILABLE` / `Address already in use` | Two supervisors or a stale engine | Keep one LaunchAgent; stop stray `iii` processes |
+| 401 `invalid subscription key or wrong API endpoint` in worker log | Endpoint reached, key or endpoint wrong | Re-test with curl (step 4) |
 
 Useful commands:
 
